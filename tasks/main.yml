@@ -1,6 +1,13 @@
 ---
 # tasks file for sa-munin
-   - include: tasks_munin_node.yml
 
-   - include: tasks_munin_master.yml
-     when: munin_mode == "master"
+  - name: Munin | Load node tasks
+    ansible.builtin.include_tasks: tasks_munin_node.yml
+    tags:
+      - munin
+
+  - name: Munin | Load master tasks
+    ansible.builtin.include_tasks: tasks_munin_master.yml
+    when: munin_mode == "master"
+    tags:
+      - munin

@@ -1,15 +1,107 @@
 ---
-
-  - name: MUNIN | Install munin master package
-    apt: pkg="munin"
-    become: yes
+  - name: Munin | Install munin master package (Debian/Ubuntu)
+    ansible.builtin.apt:
+      name: munin
+      state: present
+    become: true
+    when: ansible_os_family == 'Debian'
     tags:
       - munin
 
-  - name: MUNIN | Patch node settings /etc/munin/munin.conf
-    lineinfile: dest=/etc/munin/munin.conf  regexp="{{item.regexp}}" line="{{item.line}}" insertafter="{{item.insertafter | default('EOF')}}"
-    with_items: "{{munin_master_properties | default([])}}"
-    notify: restart munin
-    become: yes
+    # cron-driven on EL: the package ships /etc/cron.d/munin (no service).
+    # munin's perl deps (Params::Validate, Taint::Runtime ...) live in CRB —
+    # enable it first (CRB is disabled by default on Rocky). Check-then-act:
+    # `dnf config-manager --set-enabled` rewrites the repo config even when
+    # the repo is already on, so gate it on an enabled-repolist probe and
+    # only report changed on a real disabled->enabled transition.
+  - name: Munin | Enable the CRB repository (EL9)
+    ansible.builtin.shell: |
+      set -o pipefail
+      if dnf repolist --enabled | grep -Eq '^crb[[:space:]]'; then
+        echo "crb-already-enabled"
+      else
+        dnf config-manager --set-enabled crb && echo "crb-enabled"
+      fi
+    args:
+      executable: /bin/bash
+    register: munin_crb_enable
+    changed_when: "'crb-enabled' in munin_crb_enable.stdout"
+    failed_when: false
+    become: true
+    when: ansible_os_family == 'RedHat'
+    tags:
+      - munin
+
+  - name: Munin | Install munin master package (EL9, EPEL)
+    # munin's perl deps sit outside the perl stack a base box pre-installs —
+    # install them explicitly or dnf depsolve fails with "nothing provides
+    # perl(DateTime)" etc.
+    ansible.builtin.dnf:
+      name:
+        - munin
+        - perl-DateTime
+        - perl-Params-Validate
+        - perl-File-Copy-Recursive
+        - perl-Taint-Runtime
+      state: present
+    become: true
+    when: ansible_os_family == 'RedHat'
+    tags:
+      - munin
+
+  - name: Munin | Patch master settings /etc/munin/munin.conf
+    ansible.builtin.lineinfile:
+      dest: /etc/munin/munin.conf
+      regexp: "{{ item.regexp }}"
+      line: "{{ item.line }}"
+      insertafter: "{{ item.insertafter | default('EOF') }}"
+    loop: "{{ munin_master_properties | default([]) }}"
+    become: true
+    tags:
+      - munin
+
+  - name: Munin | Run the first munin-cron generation
+    # bounded honest master proof: cron machinery produces the html/graph
+    # tree from the local node. Guarded bootstrap: any generated html under
+    # htmldir means the first generation already happened (the shipped
+    # /etc/cron.d/munin owns subsequent runs) -> unchanged; an empty/missing
+    # tree triggers the run. Fresh VMs have thin data — verify asserts
+    # artifact presence, not specific graphs.
+    ansible.builtin.shell: |
+      set -o pipefail
+      # htmldir differs per family: /var/www/html/munin (EL/EPEL),
+      # /var/cache/munin/www (Debian) — any generated html means the first
+      # generation already happened
+      if [ -n "$(find /var/www/html/munin /var/cache/munin/www -name '*.html' 2>/dev/null)" ]; then
+        echo "generation-already-done"
+      else
+        runuser -u {{ munin_cron_user }} -- /usr/bin/munin-cron && echo "generation-ran"
+      fi
+    register: munin_cron_first
+    changed_when: "'generation-ran' in munin_cron_first.stdout"
+    failed_when: false
+    become: true
+    tags:
+      - munin
+
+  - name: Munin | Enable suggested plugins (master, post-generation)
+    # master mode must re-scan AFTER the first generation: generating
+    # /var/lib/munin data flips autoconf on data-dependent plugins
+    # (munin_stats & co) — without this second pass they only get enabled
+    # on the NEXT converge and idempotence sees a change
+    ansible.builtin.shell: |
+      set -o pipefail
+      suggestions="$(munin-node-configure --shell 2>/dev/null || true)"
+      if [ -n "$suggestions" ]; then
+        printf '%s\n' "$suggestions" | sh
+        echo "enabled-suggested-plugins"
+      fi
+    args:
+      executable: /bin/bash
+    register: munin_suggested_plugins_master
+    changed_when: "'enabled-suggested-plugins' in munin_suggested_plugins_master.stdout"
+    failed_when: false
+    become: true
+    notify: Munin | restart munin-node
     tags:
       - munin

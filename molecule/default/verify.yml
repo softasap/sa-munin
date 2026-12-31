@@ -1,0 +1,219 @@
+---
+# Verify playbook for the default (libvirt) scenario — per-mode acceptance.
+# NODE hosts (all four run munin-node): service running+enabled, 4949/tcp
+# listener, and the GOLD node check — fetch real metrics through the node
+# protocol (`fetch load` -> `load.value` lines).
+# MASTER host (rocky9, munin_mode: master): munin package + munin-cron
+# generation artifacts (html/graph tree under /var/cache/munin/www) —
+# honest about fresh-VM thin data (artifact presence, not specific graphs).
+- name: Verify munin installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    # resolve per-host from inventory host_vars (rocky9: master); a play-level
+    # literal would override host_vars for ALL hosts (play vars rank higher),
+    # silently skipping the whole MASTER block — seen in the first verify run
+    munin_mode: "{{ hostvars[inventory_hostname].munin_mode | default('node') }}"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert munin-node package present
+      ansible.builtin.assert:
+        that:
+          - "'munin-node' in ansible_facts.packages"
+        fail_msg: "munin-node package is not installed"
+        success_msg: "munin-node package is installed"
+
+    - name: Verify | Stat node layout
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/munin/munin-node.conf
+        - /usr/share/munin/plugins/load
+        - /usr/sbin/munin-node
+
+    - name: Verify | Assert node layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ munin_layout.results | default([]) }}"
+
+    - name: Verify | Assert service is active (systemd)
+      ansible.builtin.command: systemctl is-active munin-node
+      changed_when: false
+      register: munin_node_active
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled munin-node
+      changed_when: false
+      register: munin_node_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert munin-node service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - munin_node_active.stdout | trim == 'active'
+          - munin_node_enabled.stdout | trim == 'enabled'
+        fail_msg: "munin-node service is not running/enabled"
+        success_msg: "munin-node service is running and enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert munin-node service started (openrc/alpine)
+      ansible.builtin.command: rc-service munin-node status
+      changed_when: false
+      failed_when: false
+      register: munin_node_openrc
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert munin-node openrc service started
+      ansible.builtin.assert:
+        that:
+          - munin_node_openrc.stdout | trim is search('started')
+        fail_msg: "munin-node openrc service is not started"
+        success_msg: "munin-node openrc service is started"
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Collect TCP listeners (ss)
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: munin_listeners_ss
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Collect TCP listeners (netstat, alpine busybox)
+      ansible.builtin.command: netstat -tln
+      changed_when: false
+      register: munin_listeners_netstat
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Assert 4949/tcp listener bound
+      vars:
+        munin_listener_dump: "{{ munin_listeners_ss.stdout if ansible_os_family != 'Alpine' else munin_listeners_netstat.stdout }}"
+      ansible.builtin.assert:
+        that:
+          - "':4949' in munin_listener_dump"
+        fail_msg: "no listener bound on 4949/tcp"
+        success_msg: "munin-node listener bound on 4949/tcp"
+
+    - name: Verify | GOLD node | Fetch real metrics through the node
+      # the node protocol speaks plain lines; fetch load returns load.value
+      ansible.builtin.shell: |
+        if command -v nc >/dev/null 2>&1; then
+          printf 'fetch load\nquit\n' | nc 127.0.0.1 4949
+        else
+          exec 3<>/dev/tcp/127.0.0.1/4949
+          printf 'fetch load\nquit\n' >&3
+          timeout 4 cat <&3
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+      register: munin_fetch
+
+    - name: Verify | GOLD node | Assert plugin output served
+      ansible.builtin.assert:
+        that:
+          - "'load.value' in munin_fetch.stdout"
+        fail_msg: "the node did not serve load metrics"
+        success_msg: "node serves real metrics (fetch load -> load.value lines)"
+
+    - name: Verify | Count enabled plugin symlinks
+      ansible.builtin.command: find /etc/munin/plugins -maxdepth 1 -type l
+      changed_when: false
+      register: munin_plugin_links
+
+    - name: Verify | Assert suggested plugins enabled (symlinks present)
+      ansible.builtin.assert:
+        that:
+          - munin_plugin_links.stdout_lines | length > 0
+        fail_msg: "no plugin symlinks in /etc/munin/plugins (suggested plugins not enabled?)"
+        success_msg: "{{ munin_plugin_links.stdout_lines | length }} plugin symlinks enabled in /etc/munin/plugins"
+
+    # ---- master-mode only (rocky9 in the molecule matrix) ----
+    - name: Verify | MASTER | Assert munin master package present
+      ansible.builtin.assert:
+        that:
+          - "'munin' in ansible_facts.packages"
+        fail_msg: "the munin master package is not installed"
+        success_msg: "munin master package is installed"
+      when: munin_mode == 'master'
+
+    - name: Verify | MASTER | Stat munin-cron
+      ansible.builtin.stat:
+        path: /usr/bin/munin-cron
+      register: munin_cron_stat
+      when: munin_mode == 'master'
+
+    - name: Verify | MASTER | Assert munin-cron present
+      ansible.builtin.assert:
+        that:
+          - munin_cron_stat.stat.exists
+        fail_msg: "/usr/bin/munin-cron is missing"
+        success_msg: "/usr/bin/munin-cron present"
+      when: munin_mode == 'master'
+
+    - name: Verify | MASTER | Run munin-cron generation
+      # bounded honest master proof: the cron machinery produces the
+      # html/graph tree from the local node (fresh VM = thin data; artifact
+      # presence is the assert, not specific graphs)
+      ansible.builtin.command: "runuser -u munin -- /usr/bin/munin-cron"
+      changed_when: true
+      failed_when: false
+      register: munin_cron_run
+      when: munin_mode == 'master'
+
+    - name: Verify | MASTER | Collect generated html (family-aware htmldir)
+      # EL/EPEL: /var/www/html/munin; Debian: /var/cache/munin/www
+      vars:
+        munin_htmldir: "{{ '/var/www/html/munin' if ansible_os_family == 'RedHat' else '/var/cache/munin/www' }}"
+      ansible.builtin.command: "find {{ munin_htmldir }} -name '*.html'"
+      changed_when: false
+      register: munin_gen_html
+      when: munin_mode == 'master'
+
+    - name: Verify | MASTER | Assert generation artifacts exist
+      # honest about fresh-VM thin data: dir + generated html presence, not
+      # specific graphs
+      vars:
+        munin_htmldir: "{{ '/var/www/html/munin' if ansible_os_family == 'RedHat' else '/var/cache/munin/www' }}"
+      ansible.builtin.assert:
+        that:
+          - munin_gen_html.stdout_lines | length > 0
+        fail_msg: "no generated html under {{ munin_htmldir }} (munin-cron did not generate?)"
+        success_msg: "munin-cron generation produced {{ munin_gen_html.stdout_lines | length }} html files under {{ munin_htmldir }}"
+      when: munin_mode == 'master'
+
+    - name: Verify | MASTER | Stat the munin db dir
+      ansible.builtin.stat:
+        path: /var/lib/munin
+      register: munin_artifacts
+      when: munin_mode == 'master'
+
+    - name: Verify | MASTER | Assert munin db dir exists
+      ansible.builtin.assert:
+        that:
+          - munin_artifacts.stat.exists
+        fail_msg: "/var/lib/munin is missing (munin-cron did not generate?)"
+        success_msg: "/var/lib/munin exists (munin-cron generation ran)"
+      when: munin_mode == 'master'
+
+    - name: Verify | MASTER | Show generation summary
+      ansible.builtin.debug:
+        msg: "munin master generation: cron rc={{ munin_cron_run.rc | default('n/a') }}, html tree + munin db present"
+
+    - name: Verify | Report munin versions
+      ansible.builtin.debug:
+        msg: "munin-node {{ ansible_facts.packages['munin-node'][0].version | default('n/a') }}{% if 'munin' in ansible_facts.packages %} / munin {{ ansible_facts.packages['munin'][0].version | default('n/a') }}{% endif %}"

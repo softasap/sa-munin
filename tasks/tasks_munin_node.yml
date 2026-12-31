@@ -1,26 +1,85 @@
 ---
-
-  - name: MUNIN | Install munin node package
-    apt: pkg="{{item}}"
-    with_items:
-      - "munin-node"
-      - "munin-plugins-extra"
-    become: yes
+  - name: Munin | Install munin node packages (Debian/Ubuntu)
+    ansible.builtin.apt:
+      name:
+        - munin-node
+        - munin-plugins-extra
+      state: present
+    become: true
+    when: ansible_os_family == 'Debian'
     tags:
       - munin
 
-
-  - name: MUNIN | Enable plugins
-    file: path="/etc/munin/plugins/{{item}}" src="/usr/share/munin/plugins/{{item}}" state=link force=yes
-    with_items: "{{munin_plugins | default([]) }}"
-    become: yes
+  - name: Munin | Install munin node package (EL9, EPEL)
+    ansible.builtin.dnf:
+      name: munin-node
+      state: present
+    become: true
+    when: ansible_os_family == 'RedHat'
     tags:
       - munin
 
-  - name: MUNIN | Patch node settings /etc/munin/munin-node.conf
-    lineinfile: dest=/etc/munin/munin-node.conf  regexp="{{item.regexp}}" line="{{item.line}}" insertafter="{{item.insertafter | default('EOF')}}"
-    with_items: "{{munin_node_properties | default([])}}"
-    notify: restart munin
-    become: yes
+  - name: Munin | Install munin node package (Alpine)
+    community.general.apk:
+      name: munin-node
+      state: present
+    become: true
+    when: ansible_os_family == 'Alpine'
+    tags:
+      - munin
+
+  - name: Munin | Enable suggested plugins (munin-node-configure)
+    # debian auto-enables plugins at install; alpine ships an empty plugins
+    # dir — this standard step enables the suggested plugins everywhere.
+    # munin-node-configure --shell only emits ln lines for symlinks that are
+    # MISSING, so once every suggested plugin is enabled it emits nothing:
+    # the non-empty-suggestion capture is the honest changed signal.
+    ansible.builtin.shell: |
+      set -o pipefail
+      # munin-node-configure exits 1 on some distros even on success
+      suggestions="$(munin-node-configure --shell 2>/dev/null || true)"
+      if [ -n "$suggestions" ]; then
+        printf '%s\n' "$suggestions" | sh
+        echo "enabled-suggested-plugins"
+      fi
+    args:
+      executable: /bin/bash
+    register: munin_suggested_plugins
+    changed_when: "'enabled-suggested-plugins' in munin_suggested_plugins.stdout"
+    failed_when: false
+    become: true
+    notify: Munin | restart munin-node
+    tags:
+      - munin
+
+  - name: Munin | Enable plugins
+    ansible.builtin.file:
+      path: "/etc/munin/plugins/{{ item }}"
+      src: "/usr/share/munin/plugins/{{ item }}"
+      state: link
+      force: true
+    loop: "{{ munin_plugins | default([]) }}"
+    become: true
+    tags:
+      - munin
+
+  - name: Munin | Patch node settings /etc/munin/munin-node.conf
+    ansible.builtin.lineinfile:
+      dest: /etc/munin/munin-node.conf
+      regexp: "{{ item.regexp }}"
+      line: "{{ item.line }}"
+      insertafter: "{{ item.insertafter | default('EOF') }}"
+    loop: "{{ munin_node_properties | default([]) }}"
+    notify: Munin | restart munin-node
+    become: true
+    tags:
+      - munin
+
+  - name: Munin | Ensure munin-node running and enabled
+    ansible.builtin.service:
+      name: munin-node
+      state: started
+      enabled: true
+    become: true
     tags:
       - munin
