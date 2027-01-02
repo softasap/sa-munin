@@ -1,7 +1,15 @@
 ---
 # defaults file for sa-munin
-   munin_mode: node # master
 
-   munin_node_properties: []
+# node (default) | master
+munin_mode: node
 
-   munin_master_properties: []
+munin_node_properties: []
+
+munin_master_properties: []
+
+# plugins enabled on the node (symlinked from /usr/share/munin/plugins)
+munin_plugins: []
+
+# master: cron-driven; the package ships /etc/cron.d/munin (no service)
+munin_cron_user: munin

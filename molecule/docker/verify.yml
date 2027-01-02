@@ -1,0 +1,82 @@
+---
+# Verify playbook for the docker scenario (what CI runs).
+# Per-mode docker decision: both containers run in NODE mode (munin-node is
+# pure userspace — the gold node check works in-container); the MASTER path
+# needs cron/web artifact machinery and stays libvirt-only.
+- name: Verify munin installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert munin-node package present
+      ansible.builtin.assert:
+        that:
+          - "'munin-node' in ansible_facts.packages"
+        fail_msg: "munin-node package is not installed"
+        success_msg: "munin-node package is installed"
+
+    - name: Verify | Assert service is active (systemd)
+      ansible.builtin.command: systemctl is-active munin-node
+      changed_when: false
+      register: munin_node_active
+      # noqa: command-instead-of-module
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled munin-node
+      changed_when: false
+      register: munin_node_enabled
+      # noqa: command-instead-of-module
+
+    - name: Verify | Assert munin-node service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - munin_node_active.stdout | trim == 'active'
+          - munin_node_enabled.stdout | trim == 'enabled'
+        fail_msg: "munin-node service is not running/enabled"
+        success_msg: "munin-node service is running and enabled"
+
+    - name: Verify | Collect TCP listeners
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: munin_listeners
+
+    - name: Verify | Assert 4949/tcp listener bound
+      ansible.builtin.assert:
+        that:
+          - "':4949' in munin_listeners.stdout"
+        fail_msg: "no listener bound on 4949/tcp"
+        success_msg: "munin-node listener bound on 4949/tcp"
+
+    - name: Verify | GOLD node | Fetch real metrics through the node
+      ansible.builtin.shell: |
+        if command -v nc >/dev/null 2>&1; then
+          printf 'fetch load\nquit\n' | nc 127.0.0.1 4949
+        else
+          exec 3<>/dev/tcp/127.0.0.1/4949
+          printf 'fetch load\nquit\n' >&3
+          timeout 4 cat <&3
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+      register: munin_fetch
+
+    - name: Verify | GOLD node | Assert plugin output served
+      ansible.builtin.assert:
+        that:
+          - "'load.value' in munin_fetch.stdout"
+        fail_msg: "the node did not serve load metrics"
+        success_msg: "node serves real metrics (fetch load -> load.value lines)"
+
+    - name: Verify | Report munin-node version
+      ansible.builtin.debug:
+        msg: "munin-node {{ ansible_facts.packages['munin-node'][0].version | default('n/a') }}"
