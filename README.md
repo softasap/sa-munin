@@ -1,7 +1,7 @@
 sa-munin
 ========
 
-[![Build Status](https://github.com/softasap/sa-munin/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa-munin/actions?query=workflow%3ACI)
+[![Build Status](https://github.com/softasap/sa-munin/workflows/CI/badge.svg)](https://github.com/softasap/sa-munin/actions?query=workflow%3ACI)
 
 
 Simple usage for node:
