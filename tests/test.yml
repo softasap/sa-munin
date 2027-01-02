@@ -1,7 +1,9 @@
 ---
-- hosts: all
-  roles:
-    - {
-        role: "role_under_test",
-        docker_test: true
-      }
+- name: Converge legacy test playbook
+  hosts: all
+  vars:
+    ansible_python_interpreter: auto
+  tasks:
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test | default('role_under_test') }}"
